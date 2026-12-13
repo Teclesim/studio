@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+import argparse
+import html
+import json
+import math
+import mimetypes
+from pathlib import Path
+import sqlite3
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
+import urllib.request
+
+CATEGORY_META = {
+    "versicherung": ("🛡️", "Versicherung"),
+    "vermietung": ("🏠", "Vermietung"),
+    "finanzen": ("💰", "Finanzen & Steuern"),
+    "einkauf": ("🛒", "Einkauf"),
+    "sonstiges": ("📎", "Sonstiges"),
+}
+
+FILE_ICONS = {
+    ".pdf": "📕",
+    ".jpg": "🖼️",
+    ".jpeg": "🖼️",
+    ".png": "🖼️",
+    ".ics": "📅",
+    ".csv": "📊",
+    ".xlsx": "📊",
+    ".txt": "📄",
+}
+
+
+def get_db_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def detect_account_expr(conn: sqlite3.Connection) -> str:
+    m_cols = get_db_columns(conn, "messages")
+    a_cols = get_db_columns(conn, "attachments")
+    if "account" in m_cols:
+        return "COALESCE(NULLIF(m.account, ''), 'unbekannt')"
+    if "mailbox" in m_cols:
+        return "COALESCE(NULLIF(m.mailbox, ''), 'unbekannt')"
+    if "source" in m_cols:
+        return "COALESCE(NULLIF(m.source, ''), 'unbekannt')"
+    if "account" in a_cols:
+        return "COALESCE(NULLIF(a.account, ''), 'unbekannt')"
+    return (
+        "CASE "
+        "WHEN instr(a.stored_path, '_gmail') > 0 THEN "
+        "substr(a.stored_path, instr(a.stored_path, '_gmail') + 1, "
+        "instr(substr(a.stored_path, instr(a.stored_path, '_gmail') + 1), '_') - 1) "
+        "ELSE 'standard' END"
+    )
+
+
+def build_file_url(stored_path: str, yc_path: str, attachments_root: Path) -> str:
+    chosen = yc_path or stored_path
+    if not chosen:
+        return "#"
+    p = Path(chosen)
+    try:
+        rel = p.relative_to(attachments_root)
+        return "/files/" + "/".join(rel.parts)
+    except ValueError:
+        parts = p.parts
+        if "mail-attachments" in parts:
+            idx = parts.index("mail-attachments")
+            return "/files/" + "/".join(parts[idx + 1 :])
+        return "/files/" + p.name
+
+
+def ask_lm_studio(api_base: str, model: str, question: str, rows: list[dict]) -> str:
+    if not rows:
+        return "Keine Treffer vorhanden, die an LM Studio übergeben werden könnten."
+    blocks = []
+    for idx, r in enumerate(rows[:15], 1):
+        excerpt = (r.get("extracted_text") or r.get("body_text") or "")[:1100]
+        blocks.append(
+            f"[{idx}] Datum: {r['mail_date'][:10]} | Konto: {r['account']} | "
+            f"Kategorie: {r['category']} | Absender: {r['sender']} | "
+            f"Betreff: {r['subject']} | Anhang: {r['filename']}\n"
+            f"Kurzinfo: {r['summary'] or '-'}\nTextauszug: {excerpt}"
+        )
+    sys_prompt = (
+        "Du wertest gefilterte E-Mails und Rechnungs-/Beleg-Anhänge für Steuer- und Arbeitszwecke auf Deutsch aus. "
+        "Antworte klar strukturiert in kurzen Absätzen oder Aufzählungspunkten und nenne zu jeder Aussage "
+        "Datum, Konto, Absender und Anhangsnamen."
+    )
+    user_prompt = f"Frage / Suchauftrag: {question}\n\nGefundene Belege:\n" + "\n---\n".join(blocks)
+    payload = {
+        "model": model,
+        "temperature": 0.1,
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    req = urllib.request.Request(
+        api_base.rstrip("/") + "/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer lm-studio"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return data["choices"][0]["message"]["content"].strip()
+
+
+def render_page(
+    db_path: Path,
+    attachments_root: Path,
+    api_base: str,
+    model: str,
+    params: dict[str, list[str]],
+) -> str:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        acc_expr = detect_account_expr(conn)
+        a_cols = get_db_columns(conn, "attachments")
+        has_yc = "year_category_path" in a_cols
+        has_cat = "category" in a_cols
+        has_sum = "summary" in a_cols
+
+        accounts = [
+            r[0]
+            for r in conn.execute(
+                f"SELECT DISTINCT {acc_expr} AS acc FROM attachments a "
+                f"JOIN messages m ON m.msg_key = a.msg_key ORDER BY acc ASC"
+            ).fetchall()
+            if r[0]
+        ]
+        years = [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT substr(mail_date, 1, 4) AS yr FROM attachments "
+                "WHERE length(mail_date) >= 4 ORDER BY yr DESC"
+            ).fetchall()
+            if r[0] and r[0].isdigit()
+        ]
+
+        selected_accounts = params.get("account", [])
+        selected_cats = params.get("category", [])
+        include_unclassified = params.get("unclassified", ["1" if not params else ""])[0] == "1"
+        q_text = (params.get("q", [""])[0]).strip()
+        ai_mode = params.get("ai", ["0"])[0] == "1"
+        date_from = (params.get("date_from", [""])[0]).strip()
+        date_to = (params.get("date_to", [""])[0]).strip()
+        sort_by = params.get("sort", ["date_desc"])[0]
+        try:
+            per_page = max(5, min(200, int(params.get("per_page", ["25"])[0])))
+        except ValueError:
+            per_page = 25
+        try:
+            page = max(1, int(params.get("page", ["1"])[0]))
+        except ValueError:
+            page = 1
+
+        where = []
+        sql_params: list = []
+
+        if selected_accounts:
+            placeholders = ",".join("?" for _ in selected_accounts)
+            where.append(f"({acc_expr}) IN ({placeholders})")
+            sql_params.extend(selected_accounts)
+
+        if selected_cats and has_cat:
+            cat_conds = []
+            norm_cats = [c.lower() for c in selected_cats]
+            placeholders = ",".join("?" for _ in norm_cats)
+            cat_conds.append(f"LOWER(COALESCE(a.category, '')) IN ({placeholders})")
+            sql_params.extend(norm_cats)
+            if include_unclassified:
+                cat_conds.append("(a.category IS NULL OR a.category = '')")
+            where.append("(" + " OR ".join(cat_conds) + ")")
+        elif not include_unclassified and has_cat:
+            where.append("(a.category IS NOT NULL AND a.category != '')")
+
+        if date_from:
+            where.append("substr(a.mail_date, 1, 10) >= ?")
+            sql_params.append(date_from)
+        if date_to:
+            where.append("substr(a.mail_date, 1, 10) <= ?")
+            sql_params.append(date_to)
+
+        if q_text:
+            for token in q_text.split():
+                like = f"%{token}%"
+                sum_col = "COALESCE(a.summary, '')" if has_sum else "''"
+                where.append(
+                    f"(m.subject LIKE ? OR m.sender LIKE ? OR a.filename LIKE ? "
+                    f"OR a.extracted_text LIKE ? OR m.body_text LIKE ? OR {sum_col} LIKE ?)"
+                )
+                sql_params.extend([like, like, like, like, like, like])
+
+        where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+        sort_map = {
+            "date_desc": "a.mail_date DESC",
+            "date_asc": "a.mail_date ASC",
+            "file_asc": "a.filename ASC",
+            "sender_asc": "m.sender ASC",
+            "cat_asc": "COALESCE(a.category, 'zzz') ASC, a.mail_date DESC",
+        }
+        order_sql = sort_map.get(sort_by, "a.mail_date DESC")
+
+        total_rows = conn.execute(
+            f"SELECT COUNT(*) FROM attachments a JOIN messages m ON m.msg_key = a.msg_key {where_sql}",
+            sql_params,
+        ).fetchone()[0]
+
+        total_pages = max(1, math.ceil(total_rows / per_page))
+        if page > total_pages:
+            page = total_pages
+        offset = (page - 1) * per_page
+
+        cat_sel = "COALESCE(NULLIF(a.category, ''), 'unbekannt')" if has_cat else "'unbekannt'"
+        yc_sel = "COALESCE(a.year_category_path, '')" if has_yc else "''"
+        sum_sel = "COALESCE(a.summary, '')" if has_sum else "''"
+
+        raw_rows = conn.execute(
+            f"""
+            SELECT a.mail_date, {acc_expr} AS acc, m.sender, m.subject,
+                   a.filename, a.stored_path, {cat_sel} AS cat, {yc_sel} AS yc_path,
+                   {sum_sel} AS summary, a.extracted_text, m.body_text, a.size_bytes
+            FROM attachments a
+            JOIN messages m ON m.msg_key = a.msg_key
+            {where_sql}
+            ORDER BY {order_sql}
+            LIMIT ? OFFSET ?
+            """,
+            (*sql_params, per_page, offset),
+        ).fetchall()
+
+        items = [
+            {
+                "mail_date": r[0] or "",
+                "account": r[1] or "standard",
+                "sender": r[2] or "-",
+                "subject": r[3] or "-",
+                "filename": r[4] or "datei",
+                "stored_path": r[5] or "",
+                "category": (r[6] or "unbekannt").lower(),
+                "yc_path": r[7] or "",
+                "summary": r[8] or "",
+                "extracted_text": r[9] or "",
+                "body_text": r[10] or "",
+                "size_bytes": r[11] or 0,
+            }
+            for r in raw_rows
+        ]
+    finally:
+        conn.close()
+
+    ai_answer_html = ""
+    if ai_mode and q_text:
+        try:
+            ai_text = ask_lm_studio(api_base, model, q_text, items)
+            ai_answer_html = f"""
+            <div class="ai-box">
+              <div class="ai-title">🤖 KI-Auswertung (LM Studio · {html.escape(model)})</div>
+              <div class="ai-body">{html.escape(ai_text).replace(chr(10), '<br>')}</div>
+            </div>
+            """
+        except Exception as exc:
+            ai_answer_html = f"""
+            <div class="ai-box ai-error">
+              <div class="ai-title">⚠️ LM Studio nicht erreichbar</div>
+              <div class="ai-body">{html.escape(str(exc))}</div>
+            </div>
+            """
+
+    acc_checks = []
+    for acc in accounts:
+        checked = "checked" if (not selected_accounts or acc in selected_accounts) else ""
+        acc_checks.append(
+            f'<label class="chip"><input type="checkbox" name="account" value="{html.escape(acc)}" {checked}> '
+            f'📧 {html.escape(acc)}</label>'
+        )
+
+    cat_checks = []
+    for key, (icon, label) in CATEGORY_META.items():
+        checked = "checked" if (not selected_cats or key in selected_cats) else ""
+        cat_checks.append(
+            f'<label class="chip"><input type="checkbox" name="category" value="{key}" {checked}> '
+            f'{icon} {html.escape(label)}</label>'
+        )
+    uncls_checked = "checked" if include_unclassified else ""
+    cat_checks.append(
+        f'<label class="chip chip-muted"><input type="checkbox" name="unclassified" value="1" {uncls_checked}> '
+        f'❔ Unklassifiziert</label>'
+    )
+
+    year_btns = [
+        f'<button type="button" class="btn-year" onclick="setYear(\'{yr}\')">{yr}</button>'
+        for yr in years[:8]
+    ]
+
+    rows_html = []
+    for it in items:
+        cat = it["category"]
+        c_icon, c_label = CATEGORY_META.get(cat, ("❔", cat.capitalize()))
+        ext = Path(it["filename"]).suffix.lower()
+        f_icon = FILE_ICONS.get(ext, "📄")
+        url = build_file_url(it["stored_path"], it["yc_path"], attachments_root)
+        kb = max(1, round((it["size_bytes"] or 0) / 1024))
+        summary_txt = it["summary"] or (it["extracted_text"][:180].strip() + "…" if it["extracted_text"] else "—")
+        rows_html.append(
+            f"<tr>"
+            f"<td class='mono'>{html.escape(it['mail_date'][:10])}</td>"
+            f"<td><span class='tag-acc'>{html.escape(it['account'])}</span></td>"
+            f"<td><span class='tag-cat'>{c_icon} {html.escape(c_label)}</span></td>"
+            f"<td class='file-col'>{f_icon} <a href='{html.escape(url, quote=True)}' target='_blank'>"
+            f"{html.escape(it['filename'])}</a> <span class='size'>({kb} KB)</span></td>"
+            f"<td><strong>{html.escape(it['sender'])}</strong><br><span class='muted'>{html.escape(it['subject'])}</span></td>"
+            f"<td>{html.escape(summary_txt)}</td>"
+            f"</tr>"
+        )
+
+    if not rows_html:
+        rows_html.append("<tr><td colspan='6' class='empty'>Keine passenden Belege oder Anhänge gefunden.</td></tr>")
+
+    def page_link(target_p: int, label: str, active: bool = False, disabled: bool = False) -> str:
+        if disabled:
+            return f"<span class='pg disabled'>{html.escape(label)}</span>"
+        q_copy = {k: list(v) for k, v in params.items()}
+        q_copy["page"] = [str(target_p)]
+        href = "/?" + urlencode(q_copy, doseq=True)
+        cls = "pg active" if active else "pg"
+        return f"<a class='{cls}' href='{html.escape(href, quote=True)}'>{html.escape(label)}</a>"
+
+    pg_items = [page_link(page - 1, "« Zurück", disabled=(page <= 1))]
+    window_start = max(1, page - 2)
+    window_end = min(total_pages, page + 2)
+    if window_start > 1:
+        pg_items.append(page_link(1, "Seite 1", active=(page == 1)))
+        if window_start > 2:
+            pg_items.append("<span class='pg-dots'>…</span>")
+    for p_num in range(window_start, window_end + 1):
+        pg_items.append(page_link(p_num, f"Seite {p_num}", active=(p_num == page)))
+    if window_end < total_pages:
+        if window_end < total_pages - 1:
+            pg_items.append("<span class='pg-dots'>…</span>")
+        pg_items.append(page_link(total_pages, f"Seite {total_pages}", active=(page == total_pages)))
+    pg_items.append(page_link(page + 1, "Weiter »", disabled=(page >= total_pages)))
+
+    def sel_opt(val: str, current: str, text: str) -> str:
+        s = "selected" if val == current else ""
+        return f"<option value='{val}' {s}>{html.escape(text)}</option>"
+
+    return f"""<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Beleg- &amp; Anhangs-Suche · Steuer &amp; Archiv</title>
+  <style>
+    :root {{
+      --bg: #f4f6f9; --card: #ffffff; --text: #1e293b; --muted: #64748b;
+      --border: #cbd5e1; --primary: #0f62fe; --primary-hover: #0043ce;
+      --pill: #f1f5f9; --ai-bg: #eef6ff; --ai-border: #93c5fd;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0; padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.45;
+    }}
+    .wrap {{ max-width: 1320px; margin: 0 auto; }}
+    .topbar {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }}
+    .topbar h1 {{ margin: 0; font-size: 1.45rem; }}
+    .breadcrumb {{ font-size: 0.88rem; color: var(--muted); }}
+    .card {{
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 18px 20px; margin-bottom: 18px; box-shadow: 0 1px 2px rgba(0,0,0,0.03);
+    }}
+    .section-label {{
+      font-size: 0.82rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+      color: var(--muted); margin-bottom: 8px; display: flex; align-items: center; gap: 10px;
+    }}
+    .mini-link {{ font-size: 0.78rem; font-weight: 500; text-transform: none; color: var(--primary); cursor: pointer; text-decoration: underline; }}
+    .chips {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }}
+    .chip {{
+      display: inline-flex; align-items: center; gap: 6px; background: var(--pill);
+      border: 1px solid var(--border); border-radius: 999px; padding: 5px 12px; font-size: 0.88rem; cursor: pointer;
+    }}
+    .chip:hover {{ border-color: var(--primary); }}
+    .chip-muted {{ opacity: 0.85; }}
+    .grid-controls {{ display: grid; grid-template-columns: 2fr 1fr 1fr 1fr 0.8fr; gap: 12px; align-items: end; }}
+    @media (max-width: 960px) {{ .grid-controls {{ grid-template-columns: 1fr 1fr; }} }}
+    .field label {{ display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 4px; color: var(--muted); }}
+    input[type="text"], input[type="date"], select {{
+      width: 100%; padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; font-size: 0.92rem; background: #fff;
+    }}
+    .year-bar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }}
+    .btn-year {{ border: 1px solid var(--border); background: var(--pill); border-radius: 6px; padding: 3px 9px; font-size: 0.8rem; cursor: pointer; }}
+    .btn-year:hover {{ border-color: var(--primary); color: var(--primary); }}
+    .actions {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }}
+    .btn-primary {{ background: var(--primary); color: #fff; border: none; border-radius: 8px; padding: 10px 18px; font-size: 0.95rem; font-weight: 600; cursor: pointer; }}
+    .btn-primary:hover {{ background: var(--primary-hover); }}
+    .btn-reset {{ color: var(--muted); text-decoration: none; font-size: 0.88rem; margin-left: 12px; }}
+    .ai-toggle {{ display: inline-flex; align-items: center; gap: 8px; font-size: 0.9rem; font-weight: 600; cursor: pointer; }}
+    .ai-box {{ background: var(--ai-bg); border: 1px solid var(--ai-border); border-radius: 10px; padding: 14px 18px; margin-bottom: 18px; }}
+    .ai-error {{ background: #fef2f2; border-color: #fca5a5; }}
+    .ai-title {{ font-weight: 700; margin-bottom: 6px; }}
+    .results-head {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 0.9rem; }}
+    th, td {{ padding: 10px; border-top: 1px solid var(--border); text-align: left; vertical-align: top; }}
+    th {{ background: var(--pill); border-top: none; font-weight: 600; }}
+    .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; font-size: 0.84rem; }}
+    .tag-acc {{ background: #e2e8f0; border-radius: 6px; padding: 2px 7px; font-size: 0.8rem; font-weight: 600; white-space: nowrap; }}
+    .tag-cat {{ background: var(--pill); border: 1px solid var(--border); border-radius: 999px; padding: 2px 9px; font-size: 0.8rem; white-space: nowrap; }}
+    .file-col {{ max-width: 260px; word-break: break-word; }}
+    .size {{ color: var(--muted); font-size: 0.78rem; }}
+    .muted {{ color: var(--muted); font-size: 0.84rem; }}
+    a {{ color: var(--primary); text-decoration: none; }}
+    a:hover {{ text-decoration: underline; }}
+    .empty {{ text-align: center; padding: 28px; color: var(--muted); }}
+    .pagination {{ display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 16px; }}
+    .pg {{ padding: 6px 11px; border: 1px solid var(--border); border-radius: 7px; background: #fff; font-size: 0.86rem; color: var(--text); }}
+    .pg.active {{ background: var(--primary); color: #fff; border-color: var(--primary); font-weight: 600; }}
+    .pg.disabled {{ opacity: 0.45; pointer-events: none; }}
+    .pg-dots {{ color: var(--muted); padding: 0 4px; }}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <h1>🗂️ Beleg- &amp; Anhangs-Suche</h1>
+    <div class="breadcrumb">Archiv &rsaquo; Filter &amp; KI-Abfrage &rsaquo; <strong>Seite {page} von {total_pages}</strong> ({total_rows} Treffer)</div>
+  </div>
+
+  <form method="get" action="/" class="card">
+    <div class="section-label">
+      1. E-Mail-Konten auswählen
+      <span class="mini-link" onclick="toggleGroup('account', true)">Alle</span>
+      <span class="mini-link" onclick="toggleGroup('account', false)">Keine</span>
+    </div>
+    <div class="chips">{''.join(acc_checks) or '<span class="muted">Keine Konten gefunden</span>'}</div>
+
+    <div class="section-label">
+      2. Themen &amp; Kategorien
+      <span class="mini-link" onclick="toggleGroup('category', true)">Alle</span>
+      <span class="mini-link" onclick="toggleGroup('category', false)">Keine</span>
+    </div>
+    <div class="chips">{''.join(cat_checks)}</div>
+
+    <div class="grid-controls">
+      <div class="field">
+        <label for="q">3. Stichwort oder Frage (z. B. Versicherung, Müller, Schreiner, Rechnung)</label>
+        <input type="text" id="q" name="q" value="{html.escape(q_text)}" placeholder="Stichwort oder Frage eingeben…">
+      </div>
+      <div class="field">
+        <label for="date_from">4. Von Datum</label>
+        <input type="date" id="date_from" name="date_from" value="{html.escape(date_from)}">
+      </div>
+      <div class="field">
+        <label for="date_to">Bis Datum</label>
+        <input type="date" id="date_to" name="date_to" value="{html.escape(date_to)}">
+      </div>
+      <div class="field">
+        <label for="sort">Sortierung</label>
+        <select id="sort" name="sort">
+          {sel_opt("date_desc", sort_by, "Datum (neueste zuerst)")}
+          {sel_opt("date_asc", sort_by, "Datum (älteste zuerst)")}
+          {sel_opt("cat_asc", sort_by, "Kategorie (A–Z)")}
+          {sel_opt("sender_asc", sort_by, "Absender (A–Z)")}
+          {sel_opt("file_asc", sort_by, "Dateiname (A–Z)")}
+        </select>
+      </div>
+      <div class="field">
+        <label for="per_page">Treffer / Seite</label>
+        <select id="per_page" name="per_page">
+          {sel_opt("10", str(per_page), "10")}
+          {sel_opt("25", str(per_page), "25")}
+          {sel_opt("50", str(per_page), "50")}
+          {sel_opt("100", str(per_page), "100")}
+        </select>
+      </div>
+    </div>
+
+    <div class="year-bar">
+      <label for="tax_year_select" class="muted" style="margin:0;">Steuerjahr:</label>
+      <select id="tax_year_select" onchange="onYearSelectChange(this)" style="width:auto;padding:4px 8px;font-size:0.84rem;">
+        <option value="">Alle Jahre / frei</option>
+        <option value="2026">2026</option>
+        <option value="2025">2025</option>
+        <option value="2024">2024</option>
+        <option value="2023">2023</option>
+        <option value="2022">2022</option>
+        <option value="2021">2021</option>
+        <option value="2020">2020</option>
+        <option value="2016">2016</option>
+      </select>
+      <span class="muted">Schnellwahl:</span>
+      <span class="muted">Steuerjahr-Schnellwahl:</span>
+      {''.join(year_btns)}
+      <button type="button" class="btn-year" onclick="clearDates()">Zeitraum leeren</button>
+    </div>
+
+    <div class="actions">
+      <div>
+        <button type="submit" class="btn-primary">🔍 Suchen &amp; Filtern</button>
+        <a href="/" class="btn-reset">Filter zurücksetzen</a>
+      </div>
+      <label class="ai-toggle">
+        <input type="checkbox" name="ai" value="1" {'checked' if ai_mode else ''}>
+        🤖 Zusätzlich KI-Antwort über LM Studio erzeugen
+      </label>
+    </div>
+  </form>
+
+  {ai_answer_html}
+
+  <div class="card">
+    <div class="results-head">
+      <div><strong>{total_rows} Treffer</strong> · Anzeige {offset + 1 if total_rows else 0}–{min(offset + per_page, total_rows)}</div>
+      <div class="pagination">{''.join(pg_items)}</div>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Datum</th>
+            <th>Konto</th>
+            <th>Kategorie</th>
+            <th>Anhang (Klick öffnet Datei)</th>
+            <th>Absender &amp; Betreff</th>
+            <th>Inhaltsangabe / Textauszug</th>
+          </tr>
+        </thead>
+        <tbody>
+          {''.join(rows_html)}
+        </tbody>
+      </table>
+    </div>
+    <div class="pagination">{''.join(pg_items)}</div>
+  </div>
+</div>
+
+<script>
+function toggleGroup(name, state) {
+  document.querySelectorAll('input[name="' + name + '"]').forEach(el => {
+    el.checked = state;
+  });
+}
+function setYear(yr) {
+  const f = document.getElementById('date_from');
+  const t = document.getElementById('date_to');
+  const sel = document.getElementById('tax_year_select');
+  if (sel) sel.value = yr;
+  if (!yr) {
+    f.value = '';
+    t.value = '';
+  } else {
+    f.value = yr + '-01-01';
+    t.value = yr + '-12-31';
+  }
+  f.form.submit();
+}
+function onYearSelectChange(sel) {
+  setYear(sel.value);
+}
+function clearDates() {
+  setYear('');
+}
+</script>
+</body>
+</html>
+"""
+
+
+def run_server(args) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    db_path = Path(args.db).resolve()
+    att_root = Path(args.attachments_dir).resolve()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+
+            if path == "/" or path == "/index.html":
+                params = parse_qs(parsed.query)
+                body = render_page(db_path, att_root, args.api_base, args.model, params).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            rel_str = ""
+            if path.startswith("/files/"):
+                rel_str = path[len("/files/") :]
+            elif path.startswith("/12m/") or path.startswith("/nach-jahr-und-kategorie/") or path.startswith("/nach-kategorie/"):
+                rel_str = path.lstrip("/")
+
+            if rel_str:
+                candidate = (att_root / rel_str).resolve()
+                if att_root in candidate.parents and candidate.is_file():
+                    ctype, _ = mimetypes.guess_type(str(candidate))
+                    data = candidate.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype or "application/octet-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
+            self.send_error(404, "Nicht gefunden")
+
+        def log_message(self, fmt, *msg_args):
+            pass
+
+    server = ThreadingHTTPServer((args.bind, args.port), Handler)
+    print(f"Beleg-Web-App laeuft auf http://{args.bind}:{args.port} (DB: {db_path})", flush=True)
+    server.serve_forever()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Lokale Web-Suchmaske fuer E-Mail-Anhaenge & KI-Abfragen")
+    parser.add_argument("--db", default="/volume1/docker/studio-agent/workspace/.mail-index/mail_index.sqlite")
+    parser.add_argument("--attachments-dir", default="/volume1/docker/studio-agent/workspace/mail-attachments")
+    parser.add_argument("--bind", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--api-base", default="http://192.168.178.126:1234/v1")
+    parser.add_argument("--model", default="google/gemma-4-e4b")
+    args = parser.parse_args()
+    run_server(args)
+
+
+if __name__ == "__main__":
+    main()
