@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 import argparse
+import email
+import hashlib
 import html
+import re
 import json
 import math
 import mimetypes
@@ -69,6 +72,207 @@ def build_file_url(stored_path: str, yc_path: str, attachments_root: Path) -> st
         return "/files/" + p.name
 
 
+
+
+
+def build_search_cache_key(
+    params: dict[str, list[str]],
+    q_text: str,
+    date_from: str,
+    date_to: str,
+    sort_by: str,
+    per_page: int,
+    page: int,
+) -> str:
+    payload = {
+        "q": q_text.strip(),
+        "date_from": date_from.strip(),
+        "date_to": date_to.strip(),
+        "sort": sort_by,
+        "per_page": per_page,
+        "page": page,
+        "account": sorted(params.get("account", [])),
+        "category": sorted(c.lower() for c in params.get("category", [])),
+        "unclassified": params.get("unclassified", [""])[0] == "1",
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def get_cached_search(conn: sqlite3.Connection, cache_key: str) -> tuple[int, list[dict], str] | None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS search_cache (
+            cache_key TEXT PRIMARY KEY,
+            total_rows INTEGER NOT NULL,
+            items_json TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    row = conn.execute(
+        "SELECT total_rows, items_json, created_at FROM search_cache WHERE cache_key = ?",
+        (cache_key,),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        loaded = json.loads(row[1])
+        if isinstance(loaded, list):
+            return int(row[0]), loaded, str(row[2] or "")
+    except Exception:
+        return None
+    return None
+
+
+def save_cached_search(conn: sqlite3.Connection, cache_key: str, total_rows: int, items: list[dict]) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS search_cache (
+            cache_key TEXT PRIMARY KEY,
+            total_rows INTEGER NOT NULL,
+            items_json TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO search_cache (cache_key, total_rows, items_json, created_at)
+        VALUES (?, ?, ?, datetime('now', 'localtime'))
+        ON CONFLICT(cache_key) DO UPDATE SET
+            total_rows = excluded.total_rows,
+            items_json = excluded.items_json,
+            created_at = datetime('now', 'localtime')
+        """,
+        (cache_key, int(total_rows), json.dumps(items, ensure_ascii=False)),
+    )
+    conn.commit()
+
+
+def build_ai_cache_key(model: str, params: dict[str, list[str]], q_text: str, date_from: str, date_to: str) -> str:
+    payload = {
+        "model": model,
+        "q": q_text.strip(),
+        "date_from": date_from.strip(),
+        "date_to": date_to.strip(),
+        "account": sorted(params.get("account", [])),
+        "category": sorted(c.lower() for c in params.get("category", [])),
+        "unclassified": params.get("unclassified", [""])[0] == "1",
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def get_or_compute_ai_answer(
+    db_path: Path,
+    api_base: str,
+    model: str,
+    params: dict[str, list[str]],
+    q_text: str,
+    date_from: str,
+    date_to: str,
+    items: list[dict],
+    force_refresh: bool = False,
+) -> tuple[str, bool, str]:
+    cache_key = build_ai_cache_key(model, params, q_text, date_from, date_to)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ai_cache (
+                cache_key TEXT PRIMARY KEY,
+                model TEXT NOT NULL,
+                query_text TEXT NOT NULL,
+                filter_json TEXT NOT NULL,
+                answer_text TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.commit()
+        if not force_refresh:
+            row = conn.execute(
+                "SELECT answer_text, created_at FROM ai_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            if row and row[0]:
+                return row[0], True, str(row[1] or "")
+
+        ai_text = ask_lm_studio(api_base, model, q_text, items)
+        filter_json = json.dumps(
+            {
+                "date_from": date_from,
+                "date_to": date_to,
+                "account": sorted(params.get("account", [])),
+                "category": sorted(params.get("category", [])),
+                "unclassified": params.get("unclassified", [""])[0] == "1",
+            },
+            ensure_ascii=False,
+        )
+        conn.execute(
+            """
+            INSERT INTO ai_cache (cache_key, model, query_text, filter_json, answer_text, created_at)
+            VALUES (?, ?, ?, ?, ?, datetime('now', 'localtime'))
+            ON CONFLICT(cache_key) DO UPDATE SET
+                answer_text = excluded.answer_text,
+                filter_json = excluded.filter_json,
+                created_at = datetime('now', 'localtime')
+            """,
+            (cache_key, model, q_text, filter_json, ai_text),
+        )
+        conn.commit()
+        return ai_text, False, ""
+    finally:
+        conn.close()
+
+
+def format_ai_output_html(ai_text: str, items: list[dict], attachments_root: Path) -> str:
+    esc = html.escape(ai_text or "")
+    esc = re.sub(r"^###\s+(.+)$", r"<h4 style=\"margin:14px 0 6px 0;font-size:1rem;\">\1</h4>", esc, flags=re.MULTILINE)
+    esc = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", esc)
+    esc = esc.replace("\n", "<br>")
+
+    source_chips = []
+    for idx, it in enumerate(items[:15], 1):
+        mk = (it.get("msg_key") or "").strip()
+        fname = (it.get("filename") or "Anhang").strip()
+        furl = build_file_url(it.get("stored_path") or "", it.get("yc_path") or "", attachments_root)
+        mail_href = "/mail?" + urlencode({"msg_key": mk}) if mk else ""
+        parts = [f"<span style=\"font-weight:700;color:#334155;\">[{idx}]</span>"]
+        if mail_href:
+            parts.append(
+                f"<a href=\"{html.escape(mail_href, quote=True)}\" target=\"_blank\" "
+                f"style=\"display:inline-block;padding:2px 8px;border-radius:999px;background:#e2e8f0;"
+                f"color:#0f172a;font-size:0.75rem;font-weight:600;text-decoration:none;white-space:nowrap;\">"
+                f"✉️ Original-Mail</a>"
+            )
+        if furl:
+            parts.append(
+                f"<a href=\"{html.escape(furl, quote=True)}\" target=\"_blank\" "
+                f"style=\"display:inline-block;padding:2px 8px;border-radius:999px;background:#dbeafe;"
+                f"color:#1e40af;font-size:0.75rem;font-weight:600;text-decoration:none;white-space:nowrap;\">"
+                f"📎 {html.escape(fname[:36])}</a>"
+            )
+        source_chips.append(
+            "<span style=\"display:inline-flex;align-items:center;gap:4px;margin:3px 6px 3px 0;\">"
+            + "".join(parts)
+            + "</span>"
+        )
+
+    sources_block = ""
+    if source_chips:
+        sources_block = (
+            "<div style=\"margin-top:14px;padding-top:10px;border-top:1px solid #bfdbfe;\">"
+            "<div style=\"font-size:0.78rem;font-weight:700;color:#1e3a8a;margin-bottom:6px;\">"
+            "Quellen aus dieser Treffer-Auswahl (Original-Mail &amp; Anhang):</div>"
+            "<div style=\"display:flex;flex-wrap:wrap;align-items:center;\">"
+            + "".join(source_chips)
+            + "</div></div>"
+        )
+    return esc + sources_block
+
+
 def ask_lm_studio(api_base: str, model: str, question: str, rows: list[dict]) -> str:
     if not rows:
         return "Keine Treffer vorhanden, die an LM Studio übergeben werden könnten."
@@ -121,22 +325,29 @@ def render_page(
         has_cat = "category" in a_cols
         has_sum = "summary" in a_cols
 
-        accounts = [
-            r[0]
-            for r in conn.execute(
-                f"SELECT DISTINCT {acc_expr} AS acc FROM attachments a "
-                f"JOIN messages m ON m.msg_key = a.msg_key ORDER BY acc ASC"
-            ).fetchall()
-            if r[0]
-        ]
-        years = [
-            r[0]
-            for r in conn.execute(
-                "SELECT DISTINCT substr(mail_date, 1, 4) AS yr FROM attachments "
-                "WHERE length(mail_date) >= 4 ORDER BY yr DESC"
-            ).fetchall()
-            if r[0] and r[0].isdigit()
-        ]
+        acc_rows = conn.execute(
+            f"SELECT DISTINCT {acc_expr} AS acc FROM attachments a "
+            f"JOIN messages m ON m.msg_key = a.msg_key "
+            f"UNION "
+            f"SELECT DISTINCT {acc_expr} AS acc FROM messages m "
+            f"LEFT JOIN attachments a ON m.msg_key = a.msg_key"
+        ).fetchall()
+        accounts = sorted({str(r[0]).strip() for r in acc_rows if r[0] and str(r[0]).strip()})
+        m_cols_yr = get_db_columns(conn, "messages")
+        a_cols_yr = get_db_columns(conn, "attachments")
+        yr_queries = []
+        if "mail_date" in a_cols_yr:
+            yr_queries.append("SELECT DISTINCT substr(mail_date, 1, 4) AS yr FROM attachments WHERE length(mail_date) >= 4")
+        if "mail_date" in m_cols_yr:
+            yr_queries.append("SELECT DISTINCT substr(mail_date, 1, 4) AS yr FROM messages WHERE length(mail_date) >= 4")
+        if "tax_year" in a_cols_yr:
+            yr_queries.append("SELECT DISTINCT CAST(tax_year AS TEXT) AS yr FROM attachments WHERE tax_year IS NOT NULL")
+        yr_set = set()
+        for q_yr in yr_queries:
+            for (yr_val,) in conn.execute(q_yr).fetchall():
+                if yr_val and str(yr_val).strip().isdigit() and 1990 <= int(str(yr_val).strip()) <= 2035:
+                    yr_set.add(str(yr_val).strip())
+        years = sorted(yr_set, reverse=True)
 
         selected_accounts = params.get("account", [])
         selected_cats = params.get("category", [])
@@ -203,62 +414,81 @@ def render_page(
         }
         order_sql = sort_map.get(sort_by, "a.mail_date DESC")
 
-        total_rows = conn.execute(
-            f"SELECT COUNT(*) FROM attachments a JOIN messages m ON m.msg_key = a.msg_key {where_sql}",
-            sql_params,
-        ).fetchone()[0]
+        force_refresh_search = params.get("refresh_search", [""])[0] == "1" or params.get("refresh_ai", [""])[0] == "1"
+        s_cache_key = build_search_cache_key(params, q_text, date_from, date_to, sort_by, per_page, page)
+        cached_search = None if force_refresh_search else get_cached_search(conn, s_cache_key)
 
-        total_pages = max(1, math.ceil(total_rows / per_page))
-        if page > total_pages:
-            page = total_pages
-        offset = (page - 1) * per_page
+        if cached_search is not None:
+            total_rows, items, search_cached_at = cached_search
+            search_from_cache = True
+            total_pages = max(1, math.ceil(total_rows / per_page))
+            if page > total_pages:
+                page = total_pages
+        else:
+            search_from_cache = False
+            search_cached_at = ""
+            total_rows = conn.execute(
+                f"SELECT COUNT(*) FROM attachments a JOIN messages m ON m.msg_key = a.msg_key {where_sql}",
+                sql_params,
+            ).fetchone()[0]
 
-        cat_sel = "COALESCE(NULLIF(a.category, ''), 'unbekannt')" if has_cat else "'unbekannt'"
-        yc_sel = "COALESCE(a.year_category_path, '')" if has_yc else "''"
-        sum_sel = "COALESCE(a.summary, '')" if has_sum else "''"
+            total_pages = max(1, math.ceil(total_rows / per_page))
+            if page > total_pages:
+                page = total_pages
+            offset = (page - 1) * per_page
 
-        raw_rows = conn.execute(
-            f"""
-            SELECT a.mail_date, {acc_expr} AS acc, m.sender, m.subject,
-                   a.filename, a.stored_path, {cat_sel} AS cat, {yc_sel} AS yc_path,
-                   {sum_sel} AS summary, a.extracted_text, m.body_text, a.size_bytes
-            FROM attachments a
-            JOIN messages m ON m.msg_key = a.msg_key
-            {where_sql}
-            ORDER BY {order_sql}
-            LIMIT ? OFFSET ?
-            """,
-            (*sql_params, per_page, offset),
-        ).fetchall()
+            cat_sel = "COALESCE(NULLIF(a.category, ''), 'unbekannt')" if has_cat else "'unbekannt'"
+            yc_sel = "COALESCE(a.year_category_path, '')" if has_yc else "''"
+            sum_sel = "COALESCE(a.summary, '')" if has_sum else "''"
 
-        items = [
-            {
-                "mail_date": r[0] or "",
-                "account": r[1] or "standard",
-                "sender": r[2] or "-",
-                "subject": r[3] or "-",
-                "filename": r[4] or "datei",
-                "stored_path": r[5] or "",
-                "category": (r[6] or "unbekannt").lower(),
-                "yc_path": r[7] or "",
-                "summary": r[8] or "",
-                "extracted_text": r[9] or "",
-                "body_text": r[10] or "",
-                "size_bytes": r[11] or 0,
-            }
-            for r in raw_rows
-        ]
+            raw_rows = conn.execute(
+                f"""
+                SELECT a.mail_date, {acc_expr} AS acc, m.sender, m.subject,
+                       a.filename, a.stored_path, {cat_sel} AS cat, {yc_sel} AS yc_path,
+                       {sum_sel} AS summary, a.extracted_text, m.body_text, a.size_bytes, m.msg_key
+                FROM attachments a
+                JOIN messages m ON m.msg_key = a.msg_key
+                {where_sql}
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+                (*sql_params, per_page, offset),
+            ).fetchall()
+
+            items = [
+                {
+                    "mail_date": r[0] or "",
+                    "account": r[1] or "standard",
+                    "sender": r[2] or "-",
+                    "subject": r[3] or "-",
+                    "filename": r[4] or "datei",
+                    "stored_path": r[5] or "",
+                    "category": (r[6] or "unbekannt").lower(),
+                    "yc_path": r[7] or "",
+                    "summary": r[8] or "",
+                    "extracted_text": r[9] or "",
+                    "body_text": r[10] or "",
+                    "size_bytes": r[11] or 0,
+                    "msg_key": r[12] or "",
+                }
+                for r in raw_rows
+            ]
+            save_cached_search(conn, s_cache_key, total_rows, items)
     finally:
         conn.close()
 
     ai_answer_html = ""
+    force_refresh = params.get("refresh_ai", ["0"])[0] == "1"
     if ai_mode and q_text:
         try:
-            ai_text = ask_lm_studio(api_base, model, q_text, items)
+            ai_text, from_cache, cached_at = get_or_compute_ai_answer(
+                db_path, api_base, model, params, q_text, date_from, date_to, items, force_refresh=force_refresh
+            )
+            ai_formatted = format_ai_output_html(ai_text, items, attachments_root)
             ai_answer_html = f"""
             <div class="ai-box">
               <div class="ai-title">🤖 KI-Auswertung (LM Studio · {html.escape(model)})</div>
-              <div class="ai-body">{html.escape(ai_text).replace(chr(10), '<br>')}</div>
+              <div class="ai-body">{ai_formatted}</div>
             </div>
             """
         except Exception as exc:
@@ -295,8 +525,12 @@ def render_page(
         for yr in years[:8]
     ]
 
-    rows_html = []
-    for it in items:
+    def norm_stack_key(item: dict) -> str:
+        subj = re.sub(r"^(?:re|aw|fwd|fw|wg)\s*:\s*", "", (item.get("subject") or "").strip(), flags=re.IGNORECASE)
+        subj = re.sub(r"\s+", " ", subj).strip().lower()
+        return subj or (item.get("msg_key") or f"id:{id(item)}")
+
+    def render_single_row(it: dict, extra_badge: str = "") -> str:
         cat = it["category"]
         c_icon, c_label = CATEGORY_META.get(cat, ("❔", cat.capitalize()))
         ext = Path(it["filename"]).suffix.lower()
@@ -304,18 +538,51 @@ def render_page(
         url = build_file_url(it["stored_path"], it["yc_path"], attachments_root)
         kb = max(1, round((it["size_bytes"] or 0) / 1024))
         summary_txt = it["summary"] or (it["extracted_text"][:180].strip() + "…" if it["extracted_text"] else "—")
-        rows_html.append(
-            f"<tr>"
+        mail_href = "/mail?" + urlencode({"msg_key": it["msg_key"]}) if it.get("msg_key") else ""
+        mail_link = (
+            f' <a href="{html.escape(mail_href, quote=True)}" target="_blank" '
+            f'style="display:inline-block;margin-left:6px;padding:2px 8px;border-radius:999px;'
+            f'background:#e2e8f0;color:#0f172a;font-size:0.76rem;font-weight:600;'
+            f'text-decoration:none;white-space:nowrap;vertical-align:middle;">✉️ Original-Mail</a>'
+            if mail_href else ""
+        )
+        return (
+            "<tr>"
             f"<td class='mono'>{html.escape(it['mail_date'][:10])}</td>"
             f"<td><span class='tag-acc'>{html.escape(it['account'])}</span></td>"
             f"<td><span class='tag-cat'>{c_icon} {html.escape(c_label)}</span></td>"
             f"<td class='file-col'>{f_icon} <a href='{html.escape(url, quote=True)}' target='_blank'>"
-            f"{html.escape(it['filename'])}</a> <span class='size'>({kb} KB)</span></td>"
-            f"<td><strong>{html.escape(it['sender'])}</strong><br><span class='muted'>{html.escape(it['subject'])}</span></td>"
+            f"{html.escape(it['filename'])}</a> <span class='size'>({kb} KB)</span>{mail_link}</td>"
+            f"<td><strong>{html.escape(it['sender'])}</strong>{extra_badge}<br>"
+            f"<span class='muted'>{html.escape(it['subject'])}</span></td>"
             f"<td>{html.escape(summary_txt)}</td>"
-            f"</tr>"
+            "</tr>"
         )
 
+    stacks, stack_idx = [], {}
+    for it in items:
+        sk = norm_stack_key(it)
+        if sk not in stack_idx:
+            stack_idx[sk] = len(stacks)
+            stacks.append([])
+        stacks[stack_idx[sk]].append(it)
+
+    rows_html = []
+    for grp in stacks:
+        head = grp[0]
+        if len(grp) == 1:
+            rows_html.append(render_single_row(head))
+        else:
+            badge = f' <span class="tag-acc" style="background:#dbeafe;color:#1e40af;">📚 Stack ({len(grp)})</span>'
+            rows_html.append(render_single_row(head, extra_badge=badge))
+            sub_rows = "".join(render_single_row(sub) for sub in grp[1:])
+            rows_html.append(
+                "<tr><td colspan='6' style='background:#f8fafc;padding:6px 12px;'>"
+                f"<details><summary style='cursor:pointer;font-size:0.85rem;color:#334155;'>"
+                f"Weitere {len(grp) - 1} E-Mail(s)/Anhang im Stack anzeigen</summary>"
+                f"<table style='width:100%;margin-top:8px;border-collapse:collapse;'>{sub_rows}</table>"
+                "</details></td></tr>"
+            )
     if not rows_html:
         rows_html.append("<tr><td colspan='6' class='empty'>Keine passenden Belege oder Anhänge gefunden.</td></tr>")
 
@@ -538,35 +805,49 @@ def render_page(
 </div>
 
 <script>
-function toggleGroup(name, state) {
-  document.querySelectorAll('input[name="' + name + '"]').forEach(el => {
+function toggleGroup(name, state) {{
+  document.querySelectorAll('input[name="' + name + '"]').forEach(el => {{
     el.checked = state;
-  });
-}
-function setYear(yr) {
+  }});
+}}
+function setYear(yr) {{
   const f = document.getElementById('date_from');
   const t = document.getElementById('date_to');
   const sel = document.getElementById('tax_year_select');
   if (sel) sel.value = yr;
-  if (!yr) {
+  if (!yr) {{
     f.value = '';
     t.value = '';
-  } else {
+  }} else {{
     f.value = yr + '-01-01';
     t.value = yr + '-12-31';
-  }
+  }}
   f.form.submit();
-}
-function onYearSelectChange(sel) {
+}}
+function onYearSelectChange(sel) {{
   setYear(sel.value);
-}
-function clearDates() {
+}}
+function clearDates() {{
   setYear('');
-}
+}}
 </script>
 </body>
 </html>
 """
+
+
+
+def resolve_raw_mail_path(raw_path: str):
+    if not raw_path:
+        return None
+    cand = Path(raw_path)
+    if not cand.is_file() and raw_path.startswith("/workspace/"):
+        cand = Path("/volume1/docker/studio-agent/workspace") / raw_path[len("/workspace/"):]
+    resolved = cand.resolve()
+    roots = [Path("/workspace").resolve(), Path("/volume1/docker/studio-agent/workspace").resolve()]
+    if resolved.is_file() and any(r in resolved.parents for r in roots):
+        return resolved
+    return None
 
 
 def run_server(args) -> None:
@@ -579,6 +860,128 @@ def run_server(args) -> None:
         def do_GET(self):
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
+
+            if path == "/mail":
+                mk = (parse_qs(parsed.query).get("msg_key", [""])[0] or "").strip()
+                conn = sqlite3.connect(str(db_path))
+                conn.row_factory = sqlite3.Row
+                try:
+                    m_row = conn.execute("SELECT * FROM messages WHERE msg_key = ?", (mk,)).fetchone() if mk else None
+                    a_rows = conn.execute("SELECT * FROM attachments WHERE msg_key = ? ORDER BY id ASC", (mk,)).fetchall() if mk else []
+                finally:
+                    conn.close()
+                if not m_row:
+                    self.send_error(404, "Nachricht nicht gefunden")
+                    return
+                raw_p = str(m_row["raw_path"] or "")
+                raw_file = resolve_raw_mail_path(raw_p)
+                raw_link = ""
+                html_part = ""
+                text_part = m_row["body_text"] or ""
+                if raw_file is not None:
+                    raw_href = "/raw?" + urlencode({"msg_key": mk})
+                    raw_link = (
+                        f'<p><a href="{html.escape(raw_href, quote=True)}" target="_blank" '
+                        f'style="display:inline-block;padding:4px 10px;border-radius:999px;background:#e2e8f0;'
+                        f'color:#0f172a;text-decoration:none;font-size:0.85rem;font-weight:600;">'
+                        f'📄 Originaldatei (.eml)</a> <code style="font-size:0.8rem;">{html.escape(raw_p)}</code></p>'
+                    )
+                    try:
+                        parsed_msg = email.message_from_bytes(raw_file.read_bytes())
+                        html_chunks, txt_chunks = [], []
+                        if parsed_msg.is_multipart():
+                            for part in parsed_msg.walk():
+                                ctype = part.get_content_type()
+                                disp = (part.get("Content-Disposition") or "").lower()
+                                if "attachment" in disp:
+                                    continue
+                                payload = part.get_payload(decode=True)
+                                if payload is None:
+                                    continue
+                                decoded = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+                                if ctype == "text/html":
+                                    html_chunks.append(decoded)
+                                elif ctype == "text/plain":
+                                    txt_chunks.append(decoded)
+                        else:
+                            payload = parsed_msg.get_payload(decode=True)
+                            if payload is not None:
+                                decoded = payload.decode(parsed_msg.get_content_charset() or "utf-8", errors="replace")
+                                if parsed_msg.get_content_type() == "text/html":
+                                    html_chunks.append(decoded)
+                                else:
+                                    txt_chunks.append(decoded)
+                        if html_chunks:
+                            html_part = "\n<hr>\n".join(html_chunks)
+                        if txt_chunks:
+                            text_part = "\n\n".join(txt_chunks)
+                    except Exception:
+                        pass
+
+                att_lis = [
+                    f'<li><a href="{html.escape(build_file_url(ar["stored_path"] or "", ar["year_category_path"] or "", att_root), quote=True)}" target="_blank">{html.escape(ar["filename"] or "Anhang")}</a> — {html.escape(ar["category"] or "unklassifiziert")}</li>'
+                    for ar in a_rows
+                ]
+                att_html = "<ul>" + "".join(att_lis) + "</ul>" if att_lis else "<p>Keine Anhänge verknüpft.</p>"
+                subj_esc = html.escape(m_row["subject"] or "(Kein Betreff)")
+
+                if html_part:
+                    body_section = (
+                        '<div style="margin-bottom:10px;display:flex;gap:8px;">'
+                        '<button type="button" id="btn-fmt" onclick="showTab(\'fmt\')" style="padding:5px 12px;border-radius:999px;border:1px solid #0f172a;background:#0f172a;color:#fff;cursor:pointer;">Formatiert (HTML)</button>'
+                        '<button type="button" id="btn-txt" onclick="showTab(\'txt\')" style="padding:5px 12px;border-radius:999px;border:1px solid #94a3b8;background:#fff;color:#0f172a;cursor:pointer;">Nur Text</button>'
+                        '</div>'
+                        f'<div id="view-fmt"><iframe sandbox="allow-same-origin" srcdoc="{html.escape(html_part, quote=True)}" '
+                        f'style="width:100%;min-height:540px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;"></iframe></div>'
+                        f'<div id="view-txt" style="display:none;"><pre>{html.escape(text_part or "(Kein Textinhalt)")}</pre></div>'
+                        '<script>function showTab(t){'
+                        'document.getElementById("view-fmt").style.display=t==="fmt"?"block":"none";'
+                        'document.getElementById("view-txt").style.display=t==="txt"?"block":"none";'
+                        '}</script>'
+                    )
+                else:
+                    body_section = f"<pre>{html.escape(text_part or '(Kein Textinhalt gespeichert)')}</pre>"
+
+                html_out = (
+                    "<!DOCTYPE html><html lang=\"de\"><head><meta charset=\"utf-8\">"
+                    f"<title>{subj_esc}</title>"
+                    "<style>body{font-family:system-ui,sans-serif;max-width:1040px;margin:24px auto;padding:0 16px;background:#f8fafc;color:#0f172a}"
+                    ".box{background:#fff;border:1px solid #cbd5e1;border-radius:10px;padding:18px;margin-bottom:16px}"
+                    "pre{white-space:pre-wrap;word-wrap:break-word;background:#f1f5f9;padding:14px;border-radius:8px;font-size:0.9rem}</style></head>"
+                    "<body><p><a href=\"/\">← Zurück zur Suche</a></p>"
+                    f"<div class=\"box\"><h2>{subj_esc}</h2>"
+                    f"<p><strong>Von:</strong> {html.escape(m_row['sender'] or '-')}<br>"
+                    f"<strong>Datum:</strong> {html.escape(m_row['mail_date'] or '-')}<br>"
+                    f"<strong>Konto:</strong> {html.escape(m_row['account'] or '-')}</p>{raw_link}</div>"
+                    f"<div class=\"box\"><h3>Anhänge</h3>{att_html}</div>"
+                    f"<div class=\"box\"><h3>Nachrichteninhalt</h3>{body_section}</div>"
+                    "</body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_out)))
+                self.end_headers()
+                self.wfile.write(html_out)
+                return
+
+            if path == "/raw":
+                mk = (parse_qs(parsed.query).get("msg_key", [""])[0] or "").strip()
+                conn = sqlite3.connect(str(db_path))
+                try:
+                    r = conn.execute("SELECT raw_path FROM messages WHERE msg_key = ?", (mk,)).fetchone() if mk else None
+                finally:
+                    conn.close()
+                cand = resolve_raw_mail_path(r[0]) if (r and r[0]) else None
+                if cand is not None:
+                    data = cand.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "message/rfc822")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.send_error(404, "Originaldatei nicht verfügbar")
+                return
 
             if path == "/" or path == "/index.html":
                 params = parse_qs(parsed.query)

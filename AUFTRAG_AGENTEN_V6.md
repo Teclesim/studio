@@ -22,3 +22,7 @@ Arbeitet selbstständig und ergänzt den Arbeitsstand aus V3–V5 um saubere Ver
      * 11. Risiken und technische Schulden (inkl. offener Git/Push-Punkte)
      * 12. Glossar (Fachbegriffe wie Contribution, Mailstack, Steuer-Tag etc.)
    - Haltet die arc42-Dokumentation bei weiteren Änderungen aktuell und committet sie mit.
+
+3. Konkretes Ziel-Repository für Git & GitHub (Teclesim/studio):
+   - Das maßgebliche GitHub-Repository ist https://github.com/Teclesim/studio (im Container bereits unter /workspace/studio geklont und als Rig "studio" in Gas City registriert).
+   - Synchronisiert die Codebasis (inkl. mail-tools, Tests, Konfigurationen und docs/arc42/) sauber mit /workspace/studio, achtet darauf, dass keine sensiblen Daten (E-Mail-Inhalte, SQLite-Datenbanken, Tokens/Passwörter) in .gitignore rutschen bzw. committet werden, und pusht fertige Zwischenstände sowie Meilenstein-Tags regelmäßig nach origin main in https://github.com/Teclesim/studio.
