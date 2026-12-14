@@ -5,3 +5,9 @@ __pycache__/
 *.sqlite3
 *.db
 *.bak*
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
