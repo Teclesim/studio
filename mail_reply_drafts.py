@@ -1,3 +1,4 @@
+from reconcile_addon import search_sent_deep, search_local_deep
 #!/usr/bin/env python3
 import argparse, email, email.header, email.message, email.policy, email.utils
 import imaplib, json, os, re, sqlite3, urllib.request
@@ -267,7 +268,8 @@ def main() -> None:
             if skip:
                 print(f"  -> [Filter] Uebersprungen: {bot_r}")
                 continue
-            already_replied_exact, sent_hits = inspect_imap_sent(imap, sent_box, s_addr, subj, msg_id)
+            local_ctx, extra_terms = search_local_deep(args.db, subj, body)
+            already_replied_exact, sent_hits = search_sent_deep(imap, sent_box, s_addr, subj, body, msg_id, extra_terms, decode_mime_header, extract_plain_body)
             if already_replied_exact:
                 print("  -> [Sent-Check] Bereits per E-Mail beantwortet, uebersprungen.")
                 continue
@@ -276,8 +278,7 @@ def main() -> None:
             if not prev_rep and not named:
                 print("  -> [Filter] Uebersprungen: Neue Mail ohne fruehere Antwort und ohne Namensnennung")
                 continue
-            local_ctx = search_local_context(args.db, s_addr, subj, body)
-            ctx = ("\n".join(sent_hits) + "\n" + local_ctx).strip()
+            ctx = ("=== GESENDET ===\n" + "\n".join(sent_hits) + "\n\n=== LOKAL ===\n" + local_ctx).strip()
             t_raw = call_llm(
                 args.api_base, args.model,
                 "Stufe 1 Triage fuer Arnulf Tian. Antworte NUR als JSON: {\"needs_reply\": bool, \"has_concrete_question\": bool, \"reason\": str, \"evidence_summary\": str}. Werbung/Newsletter/reine Infos -> false. Wenn previously_replied=false -> nur true bei konkreter Frage + Namensnennung.",
@@ -295,7 +296,20 @@ def main() -> None:
                     "Stufe 2 Antwortentwurf im Namen von Arnulf Tian. Schreibe natuerlich in der Sprache der Mail, nutze gefundene Zahlungs-/Beleghinweise sachlich, ohne Platzhalter, mit passendem Gruss (z.B. 'Viele Grüße\\nArnulf'). Nur reiner Antworttext ohne Zitat.",
                     f"Von: {sender}\nBetreff: {subj}\nText:\n{body[:2500]}\n\nBelege/Hinweise: {evid}\nKontext:\n{ctx[:2000]}", 0.35
                 )
-                draft = build_draft(user, orig, r_txt, evid)
+                reconcile = call_llm(
+                    args.api_base, args.model,
+                    "Stufe 1.5 Fakten- & Nachrechnungs-Check (KEIN Brieftext, keine Anrede!). Liste NUR stichpunktartig auf: 1) Geforderter Betrag & Einzelpositionen (INV-...), 2) Gefundene Zahlungen/Belege von Arnulf (Datum, Betrag, Rechnung), 3) Offene Differenz, 4) Empfohlene PDF-Anhaenge. Max 8 Zeilen.",
+                    f"Mail:\n{body[:1800]}\n\nKontext:\n{ctx[:8000]}",
+                    0.1
+                )
+                print("  -> [Stufe 1.5 Nachrechnung] " + reconcile.replace("\n", " ")[:220])
+                r_txt = call_llm(
+                    args.api_base, args.model,
+                    "Stufe 2 Antwortentwurf im Namen von Arnulf Tian in EXAKT derselben Sprache wie die eingehende Mail (z.B. Englisch bei englischer Mail). Nutze die Fakten aus der Nachrechnung (Rechnungsnummern, Betraege, bereits gesendete Zahlungsbelege, Bitte um Klaerung/Ledger). Kein Zitat, kein Platzhalter.",
+                    f"Von: {sender}\nBetreff: {subj}\nText:\n{body[:1800]}\n\nNachrechnung:\n{reconcile}",
+                    0.25
+                )
+                draft = build_draft(user, orig, r_txt, f"{evid}\n\nNachrechnung & Belege:\n{reconcile}")
                 if args.dry_run:
                     print("  -> [Stufe 2 DRY-RUN] Entwurf:\n" + "-" * 40 + "\n" + draft.get_content()[:700])
                 else:
