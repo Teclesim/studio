@@ -487,6 +487,7 @@ def render_page(
             total_pages = max(1, math.ceil(total_rows / per_page))
         if "offset" not in locals():
             offset = (max(1, min(page, total_pages)) - 1) * per_page if "total_pages" in locals() else (page - 1) * per_page
+            total_pages = max(1, int(locals().get('total_pages') or 1))
             if page > total_pages:
                 page = total_pages
         else:
@@ -644,6 +645,8 @@ def render_page(
         )
 
     stacks, stack_idx = [], {}
+    if 'items' not in locals() or items is None:
+        items = []
     for it in items:
         sk = norm_stack_key(it)
         if sk not in stack_idx:
@@ -1134,3 +1137,170 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+# --- Schritt 4: Ampel, kompakte Konto-Labels & Sent-Filter ---
+ACCOUNT_SHORT_LABELS = {
+    "gmail": "London",
+    "gmail-sent": "London",
+    "londondenver@gmail.com": "London",
+    "gmail2": "Arnulf",
+    "gmail2-sent": "Arnulf",
+    "arnulftian@gmail.com": "Arnulf",
+    "gmail3": "Riddon",
+    "gmail3-sent": "Riddon",
+    "riddonwoods@gmail.com": "Riddon",
+    "gmail4": "Bureau",
+    "gmail4-sent": "Bureau",
+    "bureautian@gmail.com": "Bureau",
+    "gmail5": "Panorama",
+    "gmail5-sent": "Panorama",
+    "panoramaseafront@gmail.com": "Panorama",
+    "gmail10": "Samsung",
+    "gmail10-sent": "Samsung",
+    "samsung160228@gmail.com": "Samsung",
+    "mail-inbox": "London",
+    "mail-inbox-2": "Arnulf",
+    "mail-inbox-3": "Riddon",
+    "mail-inbox-4": "Bureau",
+    "mail-inbox-5": "Panorama",
+    "mail-inbox-10": "Samsung",
+}
+
+def short_account_label(acc: str) -> str:
+    key = (acc or "").strip().lower()
+    if key in ACCOUNT_SHORT_LABELS:
+        return ACCOUNT_SHORT_LABELS[key]
+    base = key.split("@", 1)[0].replace("-sent", "")
+    return (base[:8].capitalize() if base else "Konto")
+
+def is_sent_account(acc: str) -> bool:
+    return "sent" in (acc or "").strip().lower()
+
+def get_web_ampel(db_file: str) -> tuple[str, str, str]:
+    import shutil, sqlite3, urllib.request
+    reds, yellows = [], []
+    p = Path(db_file)
+    if not p.exists():
+        reds.append("DB fehlt")
+    else:
+        wal_mb = Path(f"{p}-wal").stat().st_size / (1024 * 1024) if Path(f"{p}-wal").exists() else 0.0
+        if wal_mb > 100.0:
+            yellows.append(f"WAL {wal_mb:.0f} MB")
+        try:
+            conn = sqlite3.connect(str(p), timeout=5.0)
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            conn.execute("SELECT 1 FROM attachments LIMIT 1").fetchone()
+            conn.close()
+        except Exception as exc:
+            reds.append(f"DB: {exc}")
+    try:
+        with urllib.request.urlopen("http://192.168.178.126:1234/v1/models", timeout=1.5) as r:
+            if r.status != 200:
+                reds.append("LM Studio HTTP")
+    except Exception:
+        reds.append("LM Studio offline")
+    try:
+        free_gb = shutil.disk_usage(str(p.parent if p.parent.exists() else Path("/"))).free / (1024 ** 3)
+        if free_gb < 10.0:
+            reds.append(f"Speicher {free_gb:.1f} GB")
+    except Exception:
+        pass
+    if reds:
+        return "ROT", "#dc2626", "; ".join(reds)
+    if yellows:
+        return "GELB", "#d97706", "; ".join(yellows)
+    return "GRUEN", "#16a34a", "Alle Dienste & DB stabil"
+
+def render_ampel_and_filter_bar(db_file: str, selected_shorts: list[str], include_sent: bool) -> str:
+    import html as _html
+    ampel, color, detail = get_web_ampel(db_file)
+    all_shorts = ["London", "Samsung", "Arnulf", "Riddon", "Bureau", "Panorama"]
+    active = set(selected_shorts) if selected_shorts else set(all_shorts)
+    cbs = "".join(
+        f'<label style="margin-right:10px;cursor:pointer;">'
+        f'<input type="checkbox" name="acc_short" value="{_html.escape(s)}" {"checked" if s in active else ""}> '
+        f'{_html.escape(s)}</label>'
+        for s in all_shorts
+    )
+    sent_cb = (
+        f'<label style="margin-left:8px;font-weight:600;cursor:pointer;">'
+        f'<input type="checkbox" name="include_sent" value="1" {"checked" if include_sent else ""}> '
+        f'Gesendete (Sent) einbeziehen</label>'
+    )
+    return (
+        f'<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;'
+        f'gap:10px;padding:10px 14px;margin-bottom:12px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;">'
+        f'<div style="display:flex;align-items:center;gap:8px;">'
+        f'<span style="background:{color};color:#fff;padding:3px 9px;border-radius:6px;font-weight:700;font-size:12px;">'
+        f'AMPEL: {_html.escape(ampel)}</span>'
+        f'<span style="font-size:12px;color:#334155;">{_html.escape(detail)}</span>'
+        f'</div>'
+        f'<form method="get" style="display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin:0;font-size:13px;">'
+        f'{cbs}{sent_cb}'
+        f'<button type="submit" style="margin-left:8px;padding:4px 10px;border-radius:6px;border:1px solid #94a3b8;background:#fff;cursor:pointer;">Filter anwenden</button>'
+        f'</form></div>'
+    )
+# --- Ende Schritt 4 ---
+
+
+# --- Pro-Konto Sent-Filter & Richtungs-Badge ---
+ALL_SHORT_ACCOUNTS = ["London", "Samsung", "Arnulf", "Riddon", "Bureau", "Panorama"]
+
+def account_direction_badge(acc: str) -> str:
+    import html as _html
+    raw = _html.escape(acc or "")
+    if is_sent_account(acc):
+        return f'<span title="{raw}" style="display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:600;background:#e0f2fe;color:#0369a1;">&#8599; Sent</span>'
+    return f'<span title="{raw}" style="display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:600;background:#f1f5f9;color:#475569;">&#8601; In</span>'
+
+def build_account_sent_where(selected_shorts: list[str], sent_shorts: list[str]) -> tuple[str, list]:
+    active = set(selected_shorts) if selected_shorts else set(ALL_SHORT_ACCOUNTS)
+    sent_active = set(sent_shorts)
+    clauses = []
+    params = []
+    for raw_acc, short_lbl in ACCOUNT_SHORT_LABELS.items():
+        if short_lbl not in active:
+            continue
+        is_s = is_sent_account(raw_acc)
+        if is_s and short_lbl not in sent_active:
+            continue
+        clauses.append("LOWER(COALESCE(account, '')) = ?")
+        params.append(raw_acc.lower())
+    if not clauses:
+        return "1=0", []
+    return "(" + " OR ".join(clauses) + ")", params
+
+def render_per_account_sent_bar(db_file: str, selected_shorts: list[str], sent_shorts: list[str]) -> str:
+    import html as _html
+    ampel, color, detail = get_web_ampel(db_file)
+    active = set(selected_shorts) if selected_shorts else set(ALL_SHORT_ACCOUNTS)
+    sent_active = set(sent_shorts)
+
+    groups = []
+    for s in ALL_SHORT_ACCOUNTS:
+        es = _html.escape(s)
+        acc_chk = "checked" if s in active else ""
+        sent_chk = "checked" if s in sent_active else ""
+        groups.append(
+            f'<span style="display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;">'
+            f'<label style="cursor:pointer;font-weight:600;"><input type="checkbox" name="acc_short" value="{es}" {acc_chk}> {es}</label>'
+            f'<label style="cursor:pointer;font-size:12px;color:#0369a1;" title="Gesendete Mails fuer {es} anzeigen">'
+            f'<input type="checkbox" name="sent_acc" value="{es}" {sent_chk}> Sent</label>'
+            f'</span>'
+        )
+
+    return (
+        f'<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;'
+        f'gap:10px;padding:10px 14px;margin-bottom:12px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;">'
+        f'<div style="display:flex;align-items:center;gap:8px;">'
+        f'<span style="background:{color};color:#fff;padding:3px 9px;border-radius:6px;font-weight:700;font-size:12px;">'
+        f'AMPEL: {_html.escape(ampel)}</span>'
+        f'<span style="font-size:12px;color:#334155;">{_html.escape(detail)}</span>'
+        f'</div>'
+        f'<form method="get" style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0;font-size:13px;">'
+        f'{"".join(groups)}'
+        f'<button type="submit" style="padding:4px 10px;border-radius:6px;border:1px solid #64748b;background:#0f172a;color:#fff;cursor:pointer;">Anwenden</button>'
+        f'</form></div>'
+    )
+# --- Ende Pro-Konto Sent-Filter ---
