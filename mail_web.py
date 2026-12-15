@@ -98,6 +98,12 @@ def parse_amount_input(raw: str) -> float | None:
     except ValueError:
         return None
 
+
+def format_eur_amount(val: float | None) -> str:
+    if val is None:
+        return ""
+    return f"{val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " €"
+
 def extract_best_amount(*texts: str) -> float | None:
     joined = "\n".join(t for t in texts if t)
     if not joined:
@@ -479,6 +485,8 @@ def render_page(
             total_rows, items, search_cached_at = cached_search
             search_from_cache = True
             total_pages = max(1, math.ceil(total_rows / per_page))
+        if "offset" not in locals():
+            offset = (max(1, min(page, total_pages)) - 1) * per_page
             if page > total_pages:
                 page = total_pages
         else:
@@ -690,8 +698,6 @@ def render_page(
         s = "selected" if val == current else ""
         return f"<option value='{val}' {s}>{html.escape(text)}</option>"
 
-    offset = locals().get("offset", 0)
-    per_page = locals().get("per_page", 50)
     return f"""<!DOCTYPE html>
 <html lang="de">
 <head>
