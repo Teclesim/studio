@@ -75,6 +75,55 @@ def build_file_url(stored_path: str, yc_path: str, attachments_root: Path) -> st
 
 
 
+
+AMOUNT_RE = re.compile(
+    r"(?:(?:€|eur|chf|usd|\$)\s*)?(\d{1,3}(?:[.\s]\d{3})*(?:,\d{1,2})|\d+(?:[.,]\d{1,2})?)(?:\s*(?:€|eur|chf|usd|\$))?",
+    re.IGNORECASE,
+)
+
+def parse_amount_input(raw: str) -> float | None:
+    s = (raw or "").strip().replace("€", "").replace("EUR", "").replace("eur", "").replace(" ", "")
+    if not s:
+        return None
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        val = float(s)
+        return val if val >= 0 else None
+    except ValueError:
+        return None
+
+def extract_best_amount(*texts: str) -> float | None:
+    joined = "\n".join(t for t in texts if t)
+    if not joined:
+        return None
+    total_keywords = ("gesamt", "summe", "endbetrag", "rechnungsbetrag", "zahlbetrag", "gesamtpreis", "total")
+    best_total: float | None = None
+    best_any: float | None = None
+    for m in AMOUNT_RE.finditer(joined):
+        raw_num = m.group(1)
+        full_match = m.group(0).lower()
+        has_currency = any(tok in full_match for tok in ("€", "eur", "chf", "usd", "$"))
+        val = parse_amount_input(raw_num)
+        if val is None or val <= 0:
+            continue
+        # Reine vierstellige Zahlen ohne Waehrung und ohne Komma/Punkt sind oft Jahreszahlen/PLZ
+        if not has_currency and "," not in raw_num and "." not in raw_num and len(raw_num) == 4 and 1900 <= int(val) <= 2100:
+            continue
+        ctx = joined[max(0, m.start() - 45):min(len(joined), m.end() + 45)].lower()
+        if any(k in ctx for k in total_keywords):
+            if best_total is None or val > best_total:
+                best_total = val
+        if best_any is None or val > best_any:
+            best_any = val
+    return best_total if best_total is not None else best_any
+
+
 def build_search_cache_key(
     params: dict[str, list[str]],
     q_text: str,
@@ -83,11 +132,15 @@ def build_search_cache_key(
     sort_by: str,
     per_page: int,
     page: int,
+    amount_min: str = "",
+    amount_max: str = "",
 ) -> str:
     payload = {
         "q": q_text.strip(),
         "date_from": date_from.strip(),
         "date_to": date_to.strip(),
+        "amount_min": amount_min.strip(),
+        "amount_max": amount_max.strip(),
         "sort": sort_by,
         "per_page": per_page,
         "page": page,
@@ -356,6 +409,10 @@ def render_page(
         ai_mode = params.get("ai", ["0"])[0] == "1"
         date_from = (params.get("date_from", [""])[0]).strip()
         date_to = (params.get("date_to", [""])[0]).strip()
+        amount_min = (params.get("amount_min", [""])[0]).strip()
+        amount_max = (params.get("amount_max", [""])[0]).strip()
+        amt_min_val = parse_amount_input(amount_min)
+        amt_max_val = parse_amount_input(amount_max)
         sort_by = params.get("sort", ["date_desc"])[0]
         try:
             per_page = max(5, min(200, int(params.get("per_page", ["25"])[0])))
@@ -415,7 +472,7 @@ def render_page(
         order_sql = sort_map.get(sort_by, "a.mail_date DESC")
 
         force_refresh_search = params.get("refresh_search", [""])[0] == "1" or params.get("refresh_ai", [""])[0] == "1"
-        s_cache_key = build_search_cache_key(params, q_text, date_from, date_to, sort_by, per_page, page)
+        s_cache_key = build_search_cache_key(params, q_text, date_from, date_to, sort_by, per_page, page, amount_min, amount_max)
         cached_search = None if force_refresh_search else get_cached_search(conn, s_cache_key)
 
         if cached_search is not None:
@@ -473,6 +530,25 @@ def render_page(
                 }
                 for r in raw_rows
             ]
+            if amt_min_val is not None or amt_max_val is not None:
+                filtered_items = []
+                for it in items:
+                    det_amt = extract_best_amount(it.get("summary", ""), it.get("extracted_text", ""), it.get("subject", ""), it.get("body_text", ""))
+                    if det_amt is None:
+                        continue
+                    if amt_min_val is not None and det_amt < amt_min_val:
+                        continue
+                    if amt_max_val is not None and det_amt > amt_max_val:
+                        continue
+                    it["detected_amount"] = det_amt
+                    filtered_items.append(it)
+                items = filtered_items
+                total_rows = len(items)
+                total_pages = max(1, math.ceil(total_rows / per_page))
+                if page > total_pages:
+                    page = total_pages
+                offset = (page - 1) * per_page
+                items = items[offset : offset + per_page]
             save_cached_search(conn, s_cache_key, total_rows, items)
     finally:
         conn.close()
@@ -614,9 +690,12 @@ def render_page(
         s = "selected" if val == current else ""
         return f"<option value='{val}' {s}>{html.escape(text)}</option>"
 
+    offset = locals().get("offset", 0)
+    per_page = locals().get("per_page", 50)
     return f"""<!DOCTYPE html>
 <html lang="de">
 <head>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%0A%20%20%3Cdefs%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22bg%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%221%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%231d4ed8%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%237c3aed%22%2F%3E%0A%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%3C%2Fdefs%3E%0A%20%20%3Crect%20x%3D%224%22%20y%3D%224%22%20width%3D%2256%22%20height%3D%2256%22%20rx%3D%2214%22%20fill%3D%22url%28%23bg%29%22%2F%3E%0A%20%20%3Crect%20x%3D%2213%22%20y%3D%2220%22%20width%3D%2238%22%20height%3D%2226%22%20rx%3D%224%22%20fill%3D%22%23ffffff%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M14%2021%20L32%2035%20L50%2021%22%20fill%3D%22none%22%20stroke%3D%22%231e3a8a%22%20stroke-width%3D%223.5%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%0A%20%20%3Ccircle%20cx%3D%2248%22%20cy%3D%2217%22%20r%3D%2210%22%20fill%3D%22%23fbbf24%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M48%2011%20L49.6%2015.4%20L54%2017%20L49.6%2018.6%20L48%2023%20L46.4%2018.6%20L42%2017%20L46.4%2015.4%20Z%22%20fill%3D%22%231e1b4b%22%2F%3E%0A%3C%2Fsvg%3E">
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Beleg- &amp; Anhangs-Suche · Steuer &amp; Archiv</title>
@@ -723,6 +802,10 @@ def render_page(
       <div class="field">
         <label for="date_to">Bis Datum</label>
         <input type="date" id="date_to" name="date_to" value="{html.escape(date_to)}">
+        <label for="amount_min">Betrag von (€)</label>
+        <input type="text" id="amount_min" name="amount_min" placeholder="z.B. 50,00" value="{html.escape(amount_min)}" style="width:110px;">
+        <label for="amount_max">Betrag bis (€)</label>
+        <input type="text" id="amount_max" name="amount_max" placeholder="z.B. 500,00" value="{html.escape(amount_max)}" style="width:110px;">
       </div>
       <div class="field">
         <label for="sort">Sortierung</label>
@@ -780,7 +863,7 @@ def render_page(
 
   <div class="card">
     <div class="results-head">
-      <div><strong>{total_rows} Treffer</strong> · Anzeige {offset + 1 if total_rows else 0}–{min(offset + per_page, total_rows)}</div>
+    <div><strong>{total_rows} Treffer</strong> · Anzeige {offset + 1 if total_rows else 0}–{min(offset + per_page, total_rows)}</div>
       <div class="pagination">{''.join(pg_items)}</div>
     </div>
     <div style="overflow-x:auto;">
