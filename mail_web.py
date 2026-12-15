@@ -486,7 +486,7 @@ def render_page(
             search_from_cache = True
             total_pages = max(1, math.ceil(total_rows / per_page))
         if "offset" not in locals():
-            offset = (max(1, min(page, total_pages)) - 1) * per_page
+            offset = (max(1, min(page, total_pages)) - 1) * per_page if "total_pages" in locals() else (page - 1) * per_page
             if page > total_pages:
                 page = total_pages
         else:
@@ -698,6 +698,16 @@ def render_page(
         s = "selected" if val == current else ""
         return f"<option value='{val}' {s}>{html.escape(text)}</option>"
 
+    if "per_page" not in locals():
+        per_page = 25
+    if "total_rows" not in locals():
+        total_rows = len(items) if "items" in locals() else 0
+    if "total_pages" not in locals():
+        total_pages = max(1, math.ceil(total_rows / max(1, per_page)))
+    if "page" not in locals():
+        page = 1
+    if "offset" not in locals():
+        offset = (max(1, min(page, total_pages)) - 1) * per_page
     return f"""<!DOCTYPE html>
 <html lang="de">
 <head>
