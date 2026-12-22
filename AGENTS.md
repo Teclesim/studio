@@ -124,3 +124,12 @@ bd prime                # Refresh Beads context
 
 **Architecture in one line:** issues live in a local Dolt DB; sync uses `refs/dolt/data` on your git remote; `.beads/issues.jsonl` is a passive export. See https://github.com/gastownhall/beads/blob/main/docs/core-concepts/sync-concepts.md for details and anti-patterns.
 <!-- END BEADS CODEX SETUP -->
+
+## Test-Gate für `mail_web.py` (Pflicht vor Abschluss)
+
+Für alle Änderungen und Refactorings an `/workspace/mail-tools/mail_web.py` gilt verbindlich:
+
+1. **Vor und nach jeder Änderung:** `./run_selftest.sh` ausführen (kompiliert per `py_compile`, startet Test-Server isoliert auf Port `8081` ohne Port `8080` zu berühren, prüft HTTP `200` und `UnboundLocalError`-Freiheit).
+2. **Zustandsbericht erzeugen:** `python3 status_report.py` ausführen – der Lauf gilt nur als bestanden, wenn im Report `"status": "✅ Passed"` und `"passed": true` stehen.
+3. **Kein Schein-Abschluss:** Ein Bead/Ticket (inkl. `bd close`) darf erst geschlossen werden, wenn Dateisystem-Änderungen (`git status`/`git diff`), Testlauf und grüner `status_report.py` tatsächlich vorliegen und nachvollziehbar ausgegeben wurden.
+4. **Commit-Disziplin:** Keine sensiblen Dateien (z. B. `token.json`) committen; bei Änderungen an `mail_web.py` erst nach grünem Test-Gate committen.
