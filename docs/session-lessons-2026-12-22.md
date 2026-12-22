@@ -29,3 +29,12 @@
 - **Fehlerbild:** Antworten endeten nach `Here is the patch/implementation:` ohne Code oder Dateianlage.
 - **Analyseschritt:** Dateisystem auf `plattserver` geprüft (`ls -la`, `cat -n`).
 - **Ursache & Lösung:** Explizite Nachforderung: *„Implementierung fehlt – schreibe die Datei direkt auf die Platte, führe sie aus und zeige das Ergebnis.“*
+
+## 7. Gas City / Mayor – Warum es nicht lief und feststeckte
+- **Fehlerbild:** Lange `Working`-Phasen (bis ~28 min), `Reconnecting...` nach SSE-Idle-Timeouts, offene Hintergrund-Terminals (`1 background terminal running`), fehlende `bd`-Einträge trotz Planungsantwort und fehlende Code-/Dateiausgaben.
+- **Analyseschritt:** Vergleich zwischen Mayor-Antworten, `bd list` in `/workspace/studio` und `/workspace/my-city`, sowie `curl`-Tests gegen LM Studio (`192.168.178.126:1234`).
+- **Ursache & Lösung:**
+  - **Modell- & Reasoning-Last:** Auf `/workspace/my-city` lief Codex mit `GPT-5.5 xhigh` (extrem hohes Reasoning-Budget), was lange Antwortzeiten bis zum SSE-Idle-Timeout begünstigt.
+  - **Verwaiste Subprozesse / `tmux`-Kontext:** Hintergrund-Kommandos und parallele Prompts (neuer Auftrag während laufendem Hänger) blockierten den Fluss; mit `/ps` + `/stop` bzw. `Esc` aufräumen.
+  - **Planung ohne Tool-Ausführung:** Der Mayor formulierte Epics und Patches im Text, ohne `bd create` oder Dateischreibvorgänge abzuschließen – daher immer gegen `bd list` und Dateisystem gegenprüfen.
+  - **Repo- & Pfad-Drift:** Tickets lagen teils in `/workspace/my-city` (`mc-*`) statt `/workspace/studio` (`st-s6i`), was Koordinationsschritte verlangsamte.
