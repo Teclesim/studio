@@ -38,3 +38,8 @@
   - **Verwaiste Subprozesse / `tmux`-Kontext:** Hintergrund-Kommandos und parallele Prompts (neuer Auftrag während laufendem Hänger) blockierten den Fluss; mit `/ps` + `/stop` bzw. `Esc` aufräumen.
   - **Planung ohne Tool-Ausführung:** Der Mayor formulierte Epics und Patches im Text, ohne `bd create` oder Dateischreibvorgänge abzuschließen – daher immer gegen `bd list` und Dateisystem gegenprüfen.
   - **Repo- & Pfad-Drift:** Tickets lagen teils in `/workspace/my-city` (`mc-*`) statt `/workspace/studio` (`st-s6i`), was Koordinationsschritte verlangsamte.
+
+## 8. Dolt / Gas City – Konfigurationsfehler (`secure_file_priv`)
+- **Fehlerbild:** Gas City / Beads (`bd`) startete nicht sauber bzw. blockierte wegen eines Konfigurationsfehlers beim Zugriff auf die Dolt-Datenbank.
+- **Analyseschritt:** Dolt-YAML-Konfiguration geprüft.
+- **Ursache & Lösung:** Fehlerhafte Einstellung für `secure_file_priv` in der Dolt-YAML-Konfiguration korrigiert, danach liefen `bd` und die Gas-City-Umgebung wieder an.
