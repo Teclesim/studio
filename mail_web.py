@@ -821,14 +821,18 @@ def render_page(
       <div class="field">
         <label for="date_to">Bis Datum</label>
         <input type="date" id="date_to" name="date_to" value="{html.escape(date_to)}">
+      </div>
+      <div class="field">
         <label for="amount_min">Betrag von (€)</label>
         <input type="text" id="amount_min" name="amount_min" placeholder="z.B. 50,00" value="{html.escape(amount_min)}" style="width:110px;">
+      </div>
+      <div class="field">
         <label for="amount_max">Betrag bis (€)</label>
         <input type="text" id="amount_max" name="amount_max" placeholder="z.B. 500,00" value="{html.escape(amount_max)}" style="width:110px;">
       </div>
       <div class="field">
         <label for="sort">Sortierung</label>
-        <select id="sort" name="sort">
+        <select id="sort" name="sort" style="min-width:240px;">
           {sel_opt("date_desc", sort_by, "Datum (neueste zuerst)")}
           {sel_opt("date_asc", sort_by, "Datum (älteste zuerst)")}
           {sel_opt("cat_asc", sort_by, "Kategorie (A–Z)")}
